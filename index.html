@@ -705,7 +705,6 @@ function renderSevenDaySummary(reports){
  const delta=complete?currentTotal-previousTotal:null;
  const pct=complete&&previousTotal?delta/previousTotal*100:null;
  setText('sevenDayTotal',currentCoverage?money(currentTotal):'—');
- setText('sevenDayAverage',currentCoverage?money(currentTotal/currentCoverage):'—');
  setText('sevenDayCoupons',currentCoverage?num(currentCoupons):'—');
  setText('sevenDayTicket',currentTicket===null?'—':money(currentTicket));
  setText('sevenDayCoverage',currentCoverage+' de '+expectedDays+' dia(s) com dados · '+periodLabel);
