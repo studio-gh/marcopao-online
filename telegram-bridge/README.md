@@ -5,9 +5,10 @@ The scheduled collector connects to the authorized Telegram session, navigates t
 ## Collector workflow
 
 - GitHub Actions workflow: [Marcopão report collector](https://github.com/studio-gh/marcopao-online/actions/workflows/monitorbot-monthly-probe.yml)
-- Manual modes: `daily_yesterday` and `monthly_october`.
-- Scheduled run: daily at 03:10 UTC, which is 00:10 in `America/Sao_Paulo`. It requests the previous day's report.
+- Manual modes: `daily_yesterday`, `daily_today`, `monthly_accumulated`, `top_value`, `top_quantity`, `ticket_average`, `sales_by_group`, `products_by_group`, `all_reports` and `monthly_backfill`.
+- Scheduled runs: 08:00, 11:00, 14:00, 17:00 and 20:00 in `America/Sao_Paulo` (11:00, 14:00, 17:00, 20:00 and 23:00 UTC), collecting `all_reports`. The 08:00 run requests the previous day; later runs request today.
 - The bot's menu is stateful. If the conversation is in an unexpected state, the collector uses the documented `0` reset, reselects the branch, and verifies the main menu before continuing.
+- Each report gets up to two attempts. After a failed attempt the collector resets the menu with `0`, waits 10 seconds and retries that report once; the run still fails if the second attempt fails. Look for `COLLECTION_ATTEMPT_FAILED` and `COLLECTION_SUMMARY` in the run log to see which report failed and whether the retry recovered it. Downloading run logs requires repository admin rights.
 - The report and credentials are not printed in full in public GitHub Actions logs.
 - The collector is idempotent by `content_sha256`; duplicate raw reports are ignored by PostgREST upsert.
 - The collector stops before opening Telegram if the Supabase service-role secret is missing.

@@ -1316,29 +1316,45 @@ async def main():
             if mode == "monthly_backfill":
                 os.environ["MONTHLY_REPORT_PERIOD"] = requested_month
             for report_type in modes:
-                try:
-                    # One Telegram connection, strictly sequential months, newest historical month first.
-                    now_msg = await latest_incoming(client, entity)
-                    if now_msg and ("precisa se logar" in norm(now_msg.message).lower() or "precisa fazer login" in norm(now_msg.message).lower()):
-                        await ensure_bellabyte_login(client, entity, now_msg)
-                    requested_period = requested_month or report_target_period(report_type, local_now)
-                    await collect_one_report(client, entity, report_type, requested_period, local_now)
-                    succeeded.append({"report_type": report_type, "period": requested_period})
-                except Exception as exc:
-                    failed.append({"report_type": report_type, "period": requested_month, "error": str(exc)})
-                    print(f"COLLECTION_FAILED report_type={report_type} period={requested_month or 'default'}: {type(exc).__name__}: {exc}")
+                # The Bellabyte menu is stateful and intermittently drops or
+                # delays a reply mid-sequence; one clean retry after a menu
+                # reset recovers most runs without masking a real outage,
+                # which still fails the run after the second attempt.
+                max_attempts = 2
+                for attempt in range(1, max_attempts + 1):
                     try:
-                        latest_msg = await latest_incoming(client, entity)
-                        if latest_msg:
-                            await send_choice(client, entity, latest_msg, "0", "reset menu after failed report")
-                    except Exception as reset_exc:
-                        print(f"MENU_RESET_FAILED after {report_type}: {type(reset_exc).__name__}")
-                        return 1
-                    if mode == "monthly_backfill":
-                        # Stop at first failure; resume can safely restart from that month after inspection.
-                        print("BACKFILL_PAUSED_AT=" + str(requested_month))
-                        print("COLLECTION_SUMMARY=" + json.dumps({"succeeded": succeeded, "failed": failed}, ensure_ascii=False))
-                        return 1
+                        # One Telegram connection, strictly sequential months, newest historical month first.
+                        now_msg = await latest_incoming(client, entity)
+                        if now_msg and ("precisa se logar" in norm(now_msg.message).lower() or "precisa fazer login" in norm(now_msg.message).lower()):
+                            await ensure_bellabyte_login(client, entity, now_msg)
+                        requested_period = requested_month or report_target_period(report_type, local_now)
+                        await collect_one_report(client, entity, report_type, requested_period, local_now)
+                        succeeded.append({"report_type": report_type, "period": requested_period, "attempts": attempt})
+                        break
+                    except Exception as exc:
+                        print(
+                            f"COLLECTION_ATTEMPT_FAILED report_type={report_type} "
+                            f"period={requested_month or 'default'} attempt={attempt}/{max_attempts}: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+                        try:
+                            latest_msg = await latest_incoming(client, entity)
+                            if latest_msg:
+                                await send_choice(client, entity, latest_msg, "0", "reset menu after failed report")
+                        except Exception as reset_exc:
+                            print(f"MENU_RESET_FAILED after {report_type}: {type(reset_exc).__name__}")
+                            failed.append({"report_type": report_type, "period": requested_month, "error": str(exc)})
+                            print("COLLECTION_SUMMARY=" + json.dumps({"succeeded": succeeded, "failed": failed}, ensure_ascii=False))
+                            return 1
+                        if attempt < max_attempts:
+                            await asyncio.sleep(10)
+                            continue
+                        failed.append({"report_type": report_type, "period": requested_month, "error": str(exc)})
+                        if mode == "monthly_backfill":
+                            # Stop at first failure; resume can safely restart from that month after inspection.
+                            print("BACKFILL_PAUSED_AT=" + str(requested_month))
+                            print("COLLECTION_SUMMARY=" + json.dumps({"succeeded": succeeded, "failed": failed}, ensure_ascii=False))
+                            return 1
         os.environ.pop("MONTHLY_REPORT_PERIOD", None)
         print("COLLECTION_SUMMARY=" + json.dumps({"succeeded": succeeded, "failed": failed}, ensure_ascii=False))
         return 0 if not failed else 1
