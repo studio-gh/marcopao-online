@@ -18,6 +18,54 @@ BOT = "MonitorMarcopaoBot"
 BRANCH = "MARCOPAO LANCHONETE E PANIFICACAO LTDA"
 OUT_DIR = Path("artifacts")
 
+# The 20:00 Rio run is the one that suffers most: GitHub cron can start it
+# hours late, and the shop closing makes the bot slower than the old 30s
+# waits. Longer waits plus a drained reset keep a slow reply from
+# contaminating the next attempt. Worst case stays inside the 30-minute
+# job timeout: 7 reports x 3 attempts, each attempt bounded by a handful
+# of 75s menu waits and one 90s report wait, plus 30s/60s backoff.
+REPLY_TIMEOUT_SECONDS = 75
+REPORT_TIMEOUT_SECONDS = 90
+MAX_REPORT_ATTEMPTS = 3
+RETRY_BACKOFF_SECONDS = (30, 60)
+# A run that only starts in the small hours is the previous evening's
+# scheduled run arriving late, so its periods refer to yesterday.
+EARLY_MORNING_CUTOFF_HOUR = 6
+
+
+def is_early_morning(now):
+    return now.hour < EARLY_MORNING_CUTOFF_HOUR
+
+
+def effective_reference(now):
+    """Reference instant for period calculation.
+
+    Before 06:00 Rio the run is treated as belonging to the previous day:
+    the 20:00 run delayed past midnight must still ask for yesterday's
+    sale day and, on the first of a month, the previous month, which is
+    what the bot actually returns then.
+    """
+    return now - timedelta(days=1) if is_early_morning(now) else now
+
+
+def effective_daily_mode(now):
+    """DAILY_SALES_DAY adjusted for a run starting after midnight.
+
+    'today' from the evening schedule becomes 'yesterday' in the small
+    hours, because the day that schedule meant is now the previous day
+    in the bot menu.
+    """
+    daily_mode = os.environ.get("DAILY_SALES_DAY", "yesterday").strip().lower()
+    if daily_mode == "today" and is_early_morning(now):
+        return "yesterday"
+    return daily_mode
+
+
+def retry_backoff_seconds(attempt):
+    """Backoff before the attempt after `attempt` (1-based)."""
+    index = min(attempt - 1, len(RETRY_BACKOFF_SECONDS) - 1)
+    return RETRY_BACKOFF_SECONDS[index]
+
 def norm(text):
     return " ".join((text or "").split())
 
@@ -57,7 +105,7 @@ async def latest_incoming(client, entity):
     incoming = [message for message in items if not message.out]
     return max(incoming, key=lambda message: message.id) if incoming else None
 
-async def wait_replies(client, entity, after_id, timeout=30):
+async def wait_replies(client, entity, after_id, timeout=REPLY_TIMEOUT_SECONDS):
     found = {}
     for _ in range(timeout):
         await asyncio.sleep(1)
@@ -72,13 +120,36 @@ async def wait_replies(client, entity, after_id, timeout=30):
             return sorted(found.values(), key=lambda message: message.id)
     return []
 
+async def drain_pending_replies(client, entity, quiet_seconds=5, timeout=REPLY_TIMEOUT_SECONDS):
+    """Wait until the bot stops sending before a menu reset.
+
+    A reply that was merely slow used to land in the middle of the retry
+    and scramble the stateful menu. Draining first means the reset "0"
+    is answered from a quiet conversation. Returns the latest incoming
+    message seen, or None if the bot never answered.
+    """
+    latest = await latest_incoming(client, entity)
+    latest_id = latest.id if latest else 0
+    quiet_for = 0
+    for _ in range(timeout):
+        await asyncio.sleep(1)
+        current = await latest_incoming(client, entity)
+        if current and current.id > latest_id:
+            latest, latest_id = current, current.id
+            quiet_for = 0
+            continue
+        quiet_for += 1
+        if quiet_for >= quiet_seconds:
+            break
+    return latest
+
 async def send_choice(client, entity, current, choice, reason):
     safe_choice = "<redacted>" if ("password" in reason.lower() or "login" in reason.lower()) else repr(choice)
     print(f"ACTION: sending {safe_choice} ({reason})")
     await client.send_message(entity, choice)
     replies = await wait_replies(client, entity, current.id)
     if not replies:
-        print("NO_BOT_REPLY: no response within 30 seconds.")
+        print(f"NO_BOT_REPLY: no response within {REPLY_TIMEOUT_SECONDS} seconds.")
         return None, []
     for message in replies:
         preview = norm(message.message)
@@ -767,7 +838,13 @@ def find_report_payload(replies, report_type):
     return first_message, "\n\n".join(fragments)
 
 def report_target_period(report_type, now):
+    # A run starting before 06:00 Rio is the previous evening's run
+    # arriving late; its periods refer to yesterday (and, on the first
+    # of a month, to the previous month), matching what the bot returns.
+    reference = effective_reference(now)
     if report_type == "sale_day":
+        if is_early_morning(now):
+            return reference.date().isoformat()
         daily_mode = os.environ.get("DAILY_SALES_DAY", "yesterday").strip().lower()
         if daily_mode == "today":
             return now.date().isoformat()
@@ -781,8 +858,8 @@ def report_target_period(report_type, now):
             if month_number < 1 or month_number > 12:
                 raise ValueError("MONTHLY_REPORT_PERIOD month must be 01 through 12.")
             return requested_month
-        return now.strftime("%Y-%m")
-    return now.strftime("%Y-%m")
+        return reference.strftime("%Y-%m")
+    return reference.strftime("%Y-%m")
 
 
 def is_main_menu(text):
@@ -864,7 +941,7 @@ async def find_historical_daily_report(client, entity, target_date, scan_limit=5
                 return message
     return None
 
-async def wait_for_report(client, entity, mode, after_id, timeout=30):
+async def wait_for_report(client, entity, mode, after_id, timeout=REPORT_TIMEOUT_SECONDS):
     """Poll Telegram history for the report, not just the first prompt response."""
     for _ in range(max(1, timeout // 2)):
         report = await search_recent_report(client, entity, mode, after_id=after_id)
@@ -1076,7 +1153,7 @@ async def resolve_daily_selection(client, entity, latest, replies, requested_per
 
         # Normal scheduled capture intentionally selects yesterday. For the end-of-day
         # catch-up mode, REPORT_MODE=daily_today selects Today explicitly instead.
-        daily_mode = os.environ.get("DAILY_SALES_DAY", "yesterday").strip().lower()
+        daily_mode = effective_daily_mode(local_now)
         desired_label = "hoje" if daily_mode == "today" else "dia anterior"
         desired_choice = next(
             (label for label in labels if desired_label in label.lower()),
@@ -1169,7 +1246,7 @@ async def collect_one_report(client, entity, report_type, requested_period, loca
     report, report_text = find_report_payload(replies, report_type)
     if report is None:
         # Fallback is constrained to messages arriving after this report-selection turn.
-        found = await wait_for_report(client, entity, report_type, after_id=menu_id, timeout=40)
+        found = await wait_for_report(client, entity, report_type, after_id=menu_id, timeout=REPORT_TIMEOUT_SECONDS)
         if found is not None:
             report, report_text = found, found.message or ""
     if report is None or not report_text:
@@ -1192,7 +1269,7 @@ async def collect_one_report(client, entity, report_type, requested_period, loca
 
     low = norm(report_text).lower()
     if report_type == "sale_day":
-        daily_mode = os.environ.get("DAILY_SALES_DAY", "yesterday").strip().lower()
+        daily_mode = effective_daily_mode(local_now)
         expected_label = "venda de hoje" if daily_mode == "today" else "venda do dia anterior"
         wrong_label = "venda do dia anterior" if daily_mode == "today" else "venda de hoje"
         if wrong_label in low:
@@ -1317,10 +1394,11 @@ async def main():
                 os.environ["MONTHLY_REPORT_PERIOD"] = requested_month
             for report_type in modes:
                 # The Bellabyte menu is stateful and intermittently drops or
-                # delays a reply mid-sequence; one clean retry after a menu
-                # reset recovers most runs without masking a real outage,
-                # which still fails the run after the second attempt.
-                max_attempts = 2
+                # delays a reply mid-sequence; clean retries after draining
+                # late replies and resetting the menu recover most runs
+                # without masking a real outage, which still fails the run
+                # after the last attempt.
+                max_attempts = MAX_REPORT_ATTEMPTS
                 for attempt in range(1, max_attempts + 1):
                     try:
                         # One Telegram connection, strictly sequential months, newest historical month first.
@@ -1338,7 +1416,9 @@ async def main():
                             f"{type(exc).__name__}: {exc}"
                         )
                         try:
-                            latest_msg = await latest_incoming(client, entity)
+                            # Drain first: a merely slow reply must not land
+                            # in the middle of the next attempt.
+                            latest_msg = await drain_pending_replies(client, entity)
                             if latest_msg:
                                 await send_choice(client, entity, latest_msg, "0", "reset menu after failed report")
                         except Exception as reset_exc:
@@ -1347,7 +1427,7 @@ async def main():
                             print("COLLECTION_SUMMARY=" + json.dumps({"succeeded": succeeded, "failed": failed}, ensure_ascii=False))
                             return 1
                         if attempt < max_attempts:
-                            await asyncio.sleep(10)
+                            await asyncio.sleep(retry_backoff_seconds(attempt))
                             continue
                         failed.append({"report_type": report_type, "period": requested_month, "error": str(exc)})
                         if mode == "monthly_backfill":
