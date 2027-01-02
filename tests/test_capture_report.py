@@ -515,3 +515,95 @@ class MonthlySelectorSafetyTests(unittest.TestCase):
             self.assertEqual(latest.message, "Venda Acumulada do Mês de Outubro")
         import asyncio
         asyncio.run(scenario())
+
+
+class EarlyMorningPeriodTests(unittest.TestCase):
+    """A run starting before 06:00 Rio is the previous evening's run."""
+
+    def test_new_year_small_hours_ask_for_yesterday_and_previous_month(self):
+        from unittest.mock import patch
+        now = MODULE.datetime(2027, 1, 1, 0, 38)
+        with patch.dict("os.environ", {"DAILY_SALES_DAY": "today"}, clear=False):
+            MODULE.os.environ.pop("MONTHLY_REPORT_PERIOD", None)
+            self.assertEqual(MODULE.report_target_period("sale_day", now), "2026-12-31")
+            self.assertEqual(MODULE.report_target_period("monthly_sales", now), "2026-12")
+            self.assertEqual(MODULE.report_target_period("top_value", now), "2026-12")
+            self.assertEqual(MODULE.effective_daily_mode(now), "yesterday")
+
+    def test_small_hours_mid_month_keep_current_month(self):
+        from unittest.mock import patch
+        now = MODULE.datetime(2027, 1, 15, 2, 10)
+        with patch.dict("os.environ", {"DAILY_SALES_DAY": "today"}, clear=False):
+            MODULE.os.environ.pop("MONTHLY_REPORT_PERIOD", None)
+            self.assertEqual(MODULE.report_target_period("sale_day", now), "2027-01-14")
+            self.assertEqual(MODULE.report_target_period("monthly_sales", now), "2027-01")
+
+    def test_evening_and_morning_runs_are_unchanged(self):
+        from unittest.mock import patch
+        evening = MODULE.datetime(2026, 12, 31, 20, 7)
+        morning = MODULE.datetime(2027, 1, 1, 8, 7)
+        with patch.dict("os.environ", {"DAILY_SALES_DAY": "today"}, clear=False):
+            MODULE.os.environ.pop("MONTHLY_REPORT_PERIOD", None)
+            self.assertEqual(MODULE.report_target_period("sale_day", evening), "2026-12-31")
+            self.assertEqual(MODULE.report_target_period("monthly_sales", evening), "2026-12")
+            self.assertEqual(MODULE.effective_daily_mode(evening), "today")
+        with patch.dict("os.environ", {"DAILY_SALES_DAY": "yesterday"}, clear=False):
+            MODULE.os.environ.pop("MONTHLY_REPORT_PERIOD", None)
+            self.assertEqual(MODULE.report_target_period("sale_day", morning), "2026-12-31")
+            self.assertEqual(MODULE.report_target_period("monthly_sales", morning), "2027-01")
+
+    def test_explicit_monthly_period_wins_even_in_small_hours(self):
+        from unittest.mock import patch
+        now = MODULE.datetime(2027, 1, 1, 0, 38)
+        with patch.dict("os.environ", {"MONTHLY_REPORT_PERIOD": "2025-10"}):
+            self.assertEqual(MODULE.report_target_period("monthly_sales", now), "2025-10")
+
+    def test_cutoff_boundary(self):
+        self.assertTrue(MODULE.is_early_morning(MODULE.datetime(2027, 1, 1, 5, 59)))
+        self.assertFalse(MODULE.is_early_morning(MODULE.datetime(2027, 1, 1, 6, 0)))
+
+
+class RetryPolicyTests(unittest.TestCase):
+    def test_backoff_sequence(self):
+        self.assertEqual(MODULE.retry_backoff_seconds(1), 30)
+        self.assertEqual(MODULE.retry_backoff_seconds(2), 60)
+        self.assertEqual(MODULE.MAX_REPORT_ATTEMPTS, 3)
+
+    def test_wait_defaults_are_the_longer_timeouts(self):
+        import inspect
+        self.assertEqual(
+            inspect.signature(MODULE.wait_replies).parameters["timeout"].default, 75
+        )
+        self.assertEqual(
+            inspect.signature(MODULE.wait_for_report).parameters["timeout"].default, 90
+        )
+
+    def test_drain_waits_for_late_reply_then_quiet(self):
+        import asyncio
+        from unittest.mock import patch
+
+        class FakeMessage:
+            def __init__(self, msg_id):
+                self.id = msg_id
+                self.out = False
+                self.message = "menu"
+
+        seen = [FakeMessage(10), FakeMessage(10), FakeMessage(11), FakeMessage(11),
+                FakeMessage(11), FakeMessage(11), FakeMessage(11), FakeMessage(11)]
+        calls = {"n": 0}
+
+        async def fake_latest(client, entity):
+            item = seen[min(calls["n"], len(seen) - 1)]
+            calls["n"] += 1
+            return item
+
+        async def no_sleep(_seconds):
+            return None
+
+        async def scenario():
+            with patch.object(MODULE, "latest_incoming", side_effect=fake_latest), \
+                 patch.object(MODULE.asyncio, "sleep", side_effect=no_sleep):
+                return await MODULE.drain_pending_replies(None, None, quiet_seconds=3, timeout=20)
+
+        latest = asyncio.run(scenario())
+        self.assertEqual(latest.id, 11)
