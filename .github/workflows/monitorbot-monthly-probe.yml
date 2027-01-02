@@ -35,12 +35,12 @@ on:
           - monthly_backfill
         default: all_reports
   schedule:
-    # GitHub cron is UTC. Run at 08:00, 11:00, 14:00, 17:00 and 20:00 in Rio. Pushes tagged [collect-report] also refresh data immediately.
-    - cron: "0 11 * * *"
-    - cron: "0 14 * * *"
-    - cron: "0 17 * * *"
-    - cron: "0 20 * * *"
-    - cron: "0 23 * * *"
+    # GitHub cron is UTC. Run at 08:07, 11:07, 14:07, 17:07 and 20:07 in Rio (minute 7 avoids the congested top of the hour). Pushes tagged [collect-report] also refresh data immediately.
+    - cron: "7 11 * * *"
+    - cron: "7 14 * * *"
+    - cron: "7 17 * * *"
+    - cron: "7 20 * * *"
+    - cron: "7 23 * * *"
 
 permissions:
   contents: read
@@ -121,7 +121,7 @@ jobs:
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
           TELEGRAM_SESSION_STRING: ${{ secrets.TELEGRAM_SESSION_STRING }}
           BELLABYTE_PASSWORD: ${{ secrets.BELLABYTE_PASSWORD }}
-          DAILY_SALES_DAY: ${{ github.event_name == 'workflow_dispatch' && inputs.report_mode == 'daily_today' && 'today' || github.event_name == 'schedule' && github.event.schedule != '0 11 * * *' && 'today' || contains(github.event.head_commit.message, '[collect-report:sale_day:today]') && 'today' || 'yesterday' }}
+          DAILY_SALES_DAY: ${{ github.event_name == 'workflow_dispatch' && inputs.report_mode == 'daily_today' && 'today' || github.event_name == 'schedule' && github.event.schedule != '7 11 * * *' && 'today' || contains(github.event.head_commit.message, '[collect-report:sale_day:today]') && 'today' || 'yesterday' }}
           REPORT_MODE: ${{ github.event_name == 'workflow_dispatch' && (inputs.report_mode == 'daily_today' && 'daily_yesterday' || inputs.report_mode) || (contains(github.event.head_commit.message, '[collect-report:monthly_backfill:') && 'monthly_backfill' || contains(github.event.head_commit.message, '[collect-report:ticket_average]') && 'ticket_average' || contains(github.event.head_commit.message, '[collect-report:products_by_group]') && 'products_by_group' || contains(github.event.head_commit.message, '[collect-report:sales_by_group]') && 'sales_by_group' || contains(github.event.head_commit.message, '[collect-report:top_value]') && 'top_value' || contains(github.event.head_commit.message, '[collect-report:top_quantity]') && 'top_quantity' || contains(github.event.head_commit.message, '[collect-report:monthly_sales:') && 'monthly_accumulated' || contains(github.event.head_commit.message, '[collect-report:monthly_sales]') && 'monthly_accumulated' || contains(github.event.head_commit.message, '[collect-report:sale_day:today]') && 'daily_yesterday' || contains(github.event.head_commit.message, '[collect-report:sale_day]') && 'daily_yesterday' || 'all_reports') }}
           MONTHLY_BACKFILL_START: ${{ inputs.monthly_backfill_start || steps.resolve_period.outputs.backfill_start }}
           MONTHLY_BACKFILL_END: ${{ inputs.monthly_backfill_end || steps.resolve_period.outputs.backfill_end }}
